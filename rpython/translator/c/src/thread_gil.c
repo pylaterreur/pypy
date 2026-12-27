@@ -110,6 +110,25 @@ static cond1_t gil_queue_cond[RPY_GIL_QUEUE_SLOTS];
 static Unsigned gil_queue_next;        /* the next ticket to give out */
 static Unsigned gil_queue_serving;     /* the ticket of the stealer */
 
+/* DEBUG (fork-only branch): counters, updated only while holding the GIL */
+#include <stdio.h>
+#include <stdlib.h>
+static long long rpy_gil_dbg[10];
+static const char *rpy_gil_dbg_names[10] = {
+    "yield_no_waiters", "yield_head_of_queue", "yield_behind_others",
+    "slowpath_acquires", "early_kept", "early_donated",
+    "steal_by_handover", "steal_by_fastpath", "stealer_timeouts",
+    "yield_waiting_threads_sum"};
+static void rpy_gil_dbg_dump(void)
+{
+    int i;
+    printf("gil-debug");
+    for (i = 0; i < 10; i++)
+        printf(" %s=%lld", rpy_gil_dbg_names[i], rpy_gil_dbg[i]);
+    printf("\n");
+    fflush(stdout);
+}
+
 
 static void rpy_init_mutexes(void)
 {
@@ -158,6 +177,8 @@ void RPyGilAllocate(void)
     if (rpy_waiting_threads < 0) {
         assert(rpy_waiting_threads == -42);
         rpy_init_mutexes();
+        if (getenv("RPY_GIL_DEBUG"))
+            atexit(rpy_gil_dbg_dump);
 #ifdef HAVE_PTHREAD_ATFORK
         pthread_atfork(NULL, NULL, rpy_init_mutexes);
 #endif
@@ -174,6 +195,7 @@ static void rpy_gil_steal(void)
 {
     /* Point (8): it is our turn, we are now the stealer thread.  Returns
        when we have got the GIL. */
+    int dbg_fast = 0;
     mutex2_loop_start(&mutex_gil);
     rpy_stealer_polls = 0;
 
@@ -186,6 +208,7 @@ static void rpy_gil_steal(void)
             /* point (8.A) */
             if (_rpygil_acquire_fast_path()) {
                 /* we just acquired the GIL */
+                dbg_fast = 1;
                 break;
             }
         }
@@ -204,6 +227,8 @@ static void rpy_gil_steal(void)
         rpy_stealer_polls++;
         /* Loop back. */
     }
+    rpy_gil_dbg[dbg_fast ? 7 : 6]++;
+    rpy_gil_dbg[8] += rpy_stealer_polls;
     rpy_stealer_polls = 0;
     atomic_decrement(&rpy_waiting_threads);
     mutex2_loop_stop(&mutex_gil);
@@ -293,8 +318,10 @@ void RPyGilAcquireSlowPath(void)
                     assert(RPY_FASTGIL_LOCKED(rpy_fastgil));
                     if (rpy_stealer_polls < RPY_GIL_DONATE_AFTER_POLLS) {
                         atomic_decrement(&rpy_waiting_threads);
+                        rpy_gil_dbg[4]++;
                         goto done;
                     }
+                    rpy_gil_dbg[5]++;
                     mutex2_unlock(&mutex_gil);
                     break;
                 }
@@ -311,6 +338,7 @@ void RPyGilAcquireSlowPath(void)
         rpy_gil_steal();
     }
  done:
+    rpy_gil_dbg[3]++;
     assert(RPY_FASTGIL_LOCKED(rpy_fastgil));
 #ifdef _WIN32
     SetLastError(saved_lasterror);
@@ -328,8 +356,11 @@ Signed RPyGilYieldThread(void)
     /* can be called even before RPyGilAllocate(), but in this case,
        'rpy_waiting_threads' will be -42. */
     assert(RPY_FASTGIL_LOCKED(rpy_fastgil));
-    if (rpy_waiting_threads <= 0)
+    if (rpy_waiting_threads <= 0) {
+        rpy_gil_dbg[0]++;
         return 0;
+    }
+    rpy_gil_dbg[9] += rpy_waiting_threads;
 
     /* Like RPyGilAcquireSlowPath(), which this used to call */
     saved_errno = errno;
@@ -344,6 +375,7 @@ Signed RPyGilYieldThread(void)
      */
     atomic_increment(&rpy_waiting_threads);
     ticket = gil_queue_take_ticket();
+    rpy_gil_dbg[ticket == gil_queue_serving ? 1 : 2]++;
     mutex2_unlock(&mutex_gil);
 
     /* Now nobody has got the GIL, because 'mutex_gil' is released (but

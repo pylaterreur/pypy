@@ -1,0 +1,48 @@
+name: debug rgil win
+# fork-only debug branch: runs the program of test_rgil's
+# test_yield_thread_lets_the_waiting_threads_go_first many times on Windows
+on:
+  push:
+    branches: [ "debug/rgil-win" ]
+
+permissions:
+  contents: read
+
+jobs:
+  rgil:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        persist-credentials: false
+    - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+      with:
+        python-version: "pypy2.7-8.0.0"
+    - name: Install test dependencies
+      run: pypy -m pip install hypothesis==4.39.3
+    - name: Fetch external dependencies
+      env:
+        PYTHONPATH: .
+      run: pypy get_externals.py
+    - name: Exclude the workspace from Windows Defender
+      shell: pwsh
+      run: |
+        Add-MpPreference -ExclusionPath $env:GITHUB_WORKSPACE
+        Add-MpPreference -ExclusionPath $env:RUNNER_TEMP
+        Add-MpPreference -ExclusionPath $env:TEMP
+    - name: Run the debug test
+      env:
+        PYTHONPATH: .
+        RGIL_DEBUG_RUNS: "25"
+        RGIL_DEBUG_BUSY: "0,2,4,8"
+      shell: bash
+      run: |
+        nproc || echo "$NUMBER_OF_PROCESSORS"
+        pypy pytest.py rpython/rlib/test/test_rgil_windebug.py -s -v 2>&1 | tee rgil-debug.log | grep -v '^\[' 
+    - name: Upload the log
+      if: always()
+      uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+      with:
+        name: rgil-debug-log
+        path: rgil-debug.log
