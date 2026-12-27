@@ -44,7 +44,10 @@ The slow path works as follows:
      only one will actively try to acquire the GIL. This is called "the
      stealer".
 
-  7. To become the stealer, you need to acquire 'mutex_gil_stealer'.
+  7. To become the stealer, you take a ticket and wait for your turn in a
+     first-in-first-out queue (gil_queue_take_ticket(), gil_queue_wait()).
+     The stealer passes the turn on to the next thread when it has got the
+     GIL (gil_queue_leave()).
 
   8. Once you are the stealer, you try to acquire the GIL by running the
      following loop:
@@ -62,14 +65,15 @@ To sum up, there are various possible patterns of interaction:
     thread in the fast path in point (2) OR the fast path in point (8.A). Note
     that this could be myself a bit later
 
-  - I want to explicitly yield the control to ANOTHER thread: I do this by
-    releasing mutex_gil: the stealer will acquire the GIL in point (8.B).
+  - I want to explicitly yield the control to ANOTHER thread: I take a
+    ticket, then I release mutex_gil: the stealer will acquire the GIL in
+    point (8.B), and I get it back after all the threads already waiting.
 
   - I want the GIL and there are exactly 2 threads in total: I will
     immediately become the stealer and go to point 8
 
   - I want the GIL but there are more than 2 threads in total: I will spend
-    most of my time waiting for mutex_gil_stealer, and then go to point 8
+    most of my time waiting for my turn in the queue, and then go to point 8
 
 
 */
@@ -87,15 +91,65 @@ To sum up, there are various possible patterns of interaction:
 Signed rpy_fastgil = 0;
 static Signed rpy_waiting_threads = -42;    /* GIL not initialized */
 static volatile int rpy_early_poll_n = 0;
-static mutex1_t mutex_gil_stealer;
 static mutex2_t mutex_gil;
+
+/* The queue of point (7).  A thread takes the next ticket and waits until
+   'gil_queue_serving' reaches it.  A mutex would not keep the order: when
+   a pthread mutex or an SRWLOCK is released, a thread that comes along can
+   take it before the waiter that is being woken up, and that waiter then
+   waits again at the end of the queue.  The threads that release and take
+   back the GIL keep coming along, so they could get ahead of a thread
+   again and again, for seconds.
+   The waiters sleep on one of RPY_GIL_QUEUE_SLOTS condition variables,
+   picked by their ticket, so that gil_queue_leave() usually wakes up only
+   the thread whose turn it is. */
+#define RPY_GIL_QUEUE_SLOTS  32
+static mutex1_t gil_queue_mutex;
+static cond1_t gil_queue_cond[RPY_GIL_QUEUE_SLOTS];
+static Unsigned gil_queue_next;        /* the next ticket to give out */
+static Unsigned gil_queue_serving;     /* the ticket of the stealer */
 
 
 static void rpy_init_mutexes(void)
 {
-    mutex1_init(&mutex_gil_stealer);
+    int i;
+    mutex1_init(&gil_queue_mutex);
+    for (i = 0; i < RPY_GIL_QUEUE_SLOTS; i++)
+        cond1_init(&gil_queue_cond[i]);
+    gil_queue_next = 0;
+    gil_queue_serving = 0;
     mutex2_init_locked(&mutex_gil);
     rpy_waiting_threads = 0;
+}
+
+static Unsigned gil_queue_take_ticket(void)
+{
+    Unsigned ticket;
+    mutex1_lock(&gil_queue_mutex);
+    ticket = gil_queue_next++;
+    mutex1_unlock(&gil_queue_mutex);
+    return ticket;
+}
+
+static void gil_queue_wait(Unsigned ticket)
+{
+    mutex1_lock(&gil_queue_mutex);
+    while (ticket != gil_queue_serving)
+        cond1_wait(&gil_queue_cond[ticket % RPY_GIL_QUEUE_SLOTS],
+                   &gil_queue_mutex);
+    mutex1_unlock(&gil_queue_mutex);
+}
+
+static void gil_queue_leave(void)
+{
+    Unsigned serving;
+    int waiting;
+    mutex1_lock(&gil_queue_mutex);
+    serving = ++gil_queue_serving;
+    waiting = (serving != gil_queue_next);
+    mutex1_unlock(&gil_queue_mutex);
+    if (waiting)
+        cond1_broadcast(&gil_queue_cond[serving % RPY_GIL_QUEUE_SLOTS]);
 }
 
 void RPyGilAllocate(void)
@@ -111,6 +165,43 @@ void RPyGilAllocate(void)
 
 #define RPY_GIL_POKE_MIN   40
 #define RPY_GIL_POKE_MAX  400
+
+static void rpy_gil_steal(void)
+{
+    /* Point (8): it is our turn, we are now the stealer thread.  Returns
+       when we have got the GIL. */
+    mutex2_loop_start(&mutex_gil);
+
+    /* Steals! */
+    while (1) {
+        /* Busy-looping here.  Try to look again if 'rpy_fastgil' is
+           released.
+        */
+        if (!RPY_FASTGIL_LOCKED(rpy_fastgil)) {
+            /* point (8.A) */
+            if (_rpygil_acquire_fast_path()) {
+                /* we just acquired the GIL */
+                break;
+            }
+        }
+        /* Sleep for one interval of time.  We may be woken up earlier
+           if 'mutex_gil' is released.  Point (8.B)
+        */
+        if (mutex2_lock_timeout(&mutex_gil, 0.0001)) {   /* 0.1 ms... */
+            /* We arrive here if 'mutex_gil' was recently released
+               and we just relocked it.
+             */
+            assert(RPY_FASTGIL_LOCKED(rpy_fastgil));
+            /* restore the invariant point (3) */
+            rpy_fastgil = _rpygil_get_my_ident();
+            break;
+        }
+        /* Loop back. */
+    }
+    atomic_decrement(&rpy_waiting_threads);
+    mutex2_loop_stop(&mutex_gil);
+    gil_queue_leave();
+}
 
 void RPyGilAcquireSlowPath(void)
 {
@@ -202,42 +293,11 @@ void RPyGilAcquireSlowPath(void)
         /* Now we are in point (3): mutex_gil might be released, but
            rpy_fastgil might still contain an arbitrary tid */
 
-        /* Enter the waiting queue from the end.  Assuming a roughly
-           first-in-first-out order, this will nicely give the threads
+        /* Enter the waiting queue from the end.  This gives the threads
            a round-robin chance.
         */
-        mutex1_lock(&mutex_gil_stealer);
-        mutex2_loop_start(&mutex_gil);
-
-        /* We are now the stealer thread.  Steals! */
-        while (1) {
-            /* Busy-looping here.  Try to look again if 'rpy_fastgil' is
-               released.
-            */
-            if (!RPY_FASTGIL_LOCKED(rpy_fastgil)) {
-                /* point (8.A) */
-                if (_rpygil_acquire_fast_path()) {
-                    /* we just acquired the GIL */
-                    break;
-                }
-            }
-            /* Sleep for one interval of time.  We may be woken up earlier
-               if 'mutex_gil' is released.  Point (8.B)
-            */
-            if (mutex2_lock_timeout(&mutex_gil, 0.0001)) {   /* 0.1 ms... */
-                /* We arrive here if 'mutex_gil' was recently released
-                   and we just relocked it.
-                 */
-                assert(RPY_FASTGIL_LOCKED(rpy_fastgil));
-                /* restore the invariant point (3) */
-                rpy_fastgil = _rpygil_get_my_ident();
-                break;
-            }
-            /* Loop back. */
-        }
-        atomic_decrement(&rpy_waiting_threads);
-        mutex2_loop_stop(&mutex_gil);
-        mutex1_unlock(&mutex_gil_stealer);
+        gil_queue_wait(gil_queue_take_ticket());
+        rpy_gil_steal();
     }
     assert(RPY_FASTGIL_LOCKED(rpy_fastgil));
 #ifdef _WIN32
@@ -248,24 +308,45 @@ void RPyGilAcquireSlowPath(void)
 
 Signed RPyGilYieldThread(void)
 {
+    Unsigned ticket;
+    int saved_errno;
+#ifdef _WIN32
+    DWORD saved_lasterror;
+#endif
     /* can be called even before RPyGilAllocate(), but in this case,
        'rpy_waiting_threads' will be -42. */
     assert(RPY_FASTGIL_LOCKED(rpy_fastgil));
     if (rpy_waiting_threads <= 0)
         return 0;
 
-    /* Explicitly release the 'mutex_gil'.
+    /* Like RPyGilAcquireSlowPath(), which this used to call */
+    saved_errno = errno;
+#ifdef _WIN32
+    saved_lasterror = GetLastError();
+#endif
+
+    /* Enter the waiting queue from the end, before we explicitly
+       release the 'mutex_gil': the threads that are already waiting
+       will get the GIL before we get it back, even if we are not
+       scheduled again for a while.
      */
+    atomic_increment(&rpy_waiting_threads);
+    ticket = gil_queue_take_ticket();
     mutex2_unlock(&mutex_gil);
 
     /* Now nobody has got the GIL, because 'mutex_gil' is released (but
-       rpy_fastgil is still locked).  Call RPyGilAcquire().  It will
-       enqueue ourselves at the end of the 'mutex_gil_stealer' queue.
-       If there is no other waiting thread, it will fall through both
-       its mutex_lock() and mutex_lock_timeout() now.  But that's
-       unlikely, because we tested above that 'rpy_waiting_threads > 0'.
+       rpy_fastgil is still locked).  Wait for our turn.  If there is no
+       other waiting thread, we will fall through both gil_queue_wait()
+       and mutex2_lock_timeout() now.  But that's unlikely, because we
+       tested above that 'rpy_waiting_threads > 0'.
      */
-    RPyGilAcquire();
+    gil_queue_wait(ticket);
+    rpy_gil_steal();
+    assert(RPY_FASTGIL_LOCKED(rpy_fastgil));
+#ifdef _WIN32
+    SetLastError(saved_lasterror);
+#endif
+    errno = saved_errno;
     return 1;
 }
 
